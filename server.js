@@ -5,7 +5,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 // Bump this when deploying so /health confirms which server version Render is running.
-const RELAY_VERSION = 16;
+const RELAY_VERSION = 17;
 // Set this in Render before using /admin/clients.
 // Example: ADMIN_TOKEN=change-me-to-a-long-random-value
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
@@ -313,6 +313,20 @@ function chatAlbumScope(userId, peerId) {
   if (!isValidUserId(a) || !isValidUserId(b)) return "";
   const pair = [a, b].sort();
   return `chat_${pair[0].length}_${pair[0]}_${pair[1].length}_${pair[1]}`;
+}
+
+// Personal cloud vault. The path contains a passphrase-derived capability, so neither the relay
+// nor storage needs a password or a billing account: it only signs short-lived URLs for a small,
+// already-encrypted blob. The app derives the same path/key after a reinstall.
+const MAX_PERSONAL_STATE_BYTES = 1024 * 1024;
+const MAX_CHAT_BACKUP_BYTES = 8 * 1024 * 1024;
+
+function isValidVaultId(value) {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+}
+
+function personalVaultKey(userId, vaultId, fileName = "state.bin") {
+  return `personal/${userId}/${vaultId}/${fileName}`;
 }
 
 function recordBlockEvent(action, blocker, blocked, source) {
@@ -795,7 +809,7 @@ function buildHealthFeatures() {
     "album_chat_scoped", "album_multipart_upload", "chat_file_cloud_b2",
     "album_presigned_url_fixed", "album_delete_all_versions",
     "presence_authoritative_last_seen", "socket_aware_file_routing",
-    "e2ee_opaque_payload"
+    "e2ee_opaque_payload", "personal_cloud_vault"
   ];
   if (fcmMessaging) features.push("fcm_push");
   if (firestoreDb) features.push("firestore_inbox");
@@ -1184,6 +1198,128 @@ const server = http.createServer(async (req, res) => {
       maxUploadBytes: Number.isFinite(MAX_ALBUM_UPLOAD_BYTES) ? MAX_ALBUM_UPLOAD_BYTES : 52428800,
       multipartParts: ALBUM_MULTIPART_MAX_PARTS,
       multipartThresholdBytes: ALBUM_MULTIPART_THRESHOLD_BYTES
+    });
+    return;
+  }
+
+  // Personal encrypted state blob (Keep Memo, Notes and album mapping). The relay never receives
+  // the plaintext or the passphrase; it only signs a direct device <-> B2/R2 URL.
+  if (url.pathname === "/api/personal-state/upload-url") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Personal cloud restore is not configured on the server" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 65536);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const vaultId = isValidVaultId(body.vaultId) ? body.vaultId : "";
+    const size = Number(body.size);
+    if (!userId || !vaultId || !Number.isFinite(size) || size <= 0
+        || size > MAX_PERSONAL_STATE_BYTES) {
+      sendJson(res, 400, { ok: false, error: "Invalid personal state upload request" });
+      return;
+    }
+    const key = personalVaultKey(userId, vaultId);
+    sendJson(res, 200, {
+      ok: true,
+      key,
+      uploadUrl: s3PresignUrl("PUT", key, 900),
+      expiresIn: 900
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/personal-state/download-url") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Personal cloud restore is not configured on the server" });
+      return;
+    }
+    const userId = (url.searchParams.get("userId") || "").trim().toLowerCase();
+    const vaultId = (url.searchParams.get("vaultId") || "").trim().toLowerCase();
+    if (!isValidUserId(userId) || !isValidVaultId(vaultId)) {
+      sendJson(res, 400, { ok: false, error: "Invalid personal state request" });
+      return;
+    }
+    const key = personalVaultKey(userId, vaultId);
+    sendJson(res, 200, {
+      ok: true,
+      key,
+      downloadUrl: s3PresignUrl("GET", key, 900),
+      expiresIn: 900
+    });
+    return;
+  }
+
+  // Encrypted full chat backup. It uses the same vault capability as personal state, but lives
+  // in a separate object so a large chat history never displaces the small state blob.
+  if (url.pathname === "/api/chat-backup/upload-url") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Personal cloud restore is not configured on the server" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 65536);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const vaultId = isValidVaultId(body.vaultId) ? body.vaultId : "";
+    const size = Number(body.size);
+    if (!userId || !vaultId || !Number.isFinite(size) || size <= 0
+        || size > MAX_CHAT_BACKUP_BYTES) {
+      sendJson(res, 400, { ok: false, error: "Invalid chat backup upload request" });
+      return;
+    }
+    const key = personalVaultKey(userId, vaultId, "chats.bin");
+    sendJson(res, 200, {
+      ok: true,
+      key,
+      uploadUrl: s3PresignUrl("PUT", key, 900),
+      expiresIn: 900
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/chat-backup/download-url") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Personal cloud restore is not configured on the server" });
+      return;
+    }
+    const userId = (url.searchParams.get("userId") || "").trim().toLowerCase();
+    const vaultId = (url.searchParams.get("vaultId") || "").trim().toLowerCase();
+    if (!isValidUserId(userId) || !isValidVaultId(vaultId)) {
+      sendJson(res, 400, { ok: false, error: "Invalid chat backup request" });
+      return;
+    }
+    const key = personalVaultKey(userId, vaultId, "chats.bin");
+    sendJson(res, 200, {
+      ok: true,
+      key,
+      downloadUrl: s3PresignUrl("GET", key, 900),
+      expiresIn: 900
     });
     return;
   }
