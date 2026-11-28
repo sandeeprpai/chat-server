@@ -144,6 +144,52 @@ function inboxDocId(toId, payload) {
   return crypto.createHash("sha256").update(seed).digest("hex");
 }
 
+function accountRef(userId) {
+  if (!firestoreDb) return null;
+  return firestoreDb.collection("accounts").doc(userId);
+}
+
+function hashAccountPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(password || ""), salt, 64, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 64 * 1024 * 1024
+  });
+  return salt.toString("hex") + ":" + hash.toString("hex");
+}
+
+function verifyAccountPassword(password, stored) {
+  if (typeof stored !== "string" || !stored.includes(":")) return false;
+  const parts = stored.split(":");
+  if (parts.length !== 2) return false;
+  try {
+    const salt = Buffer.from(parts[0], "hex");
+    const expected = Buffer.from(parts[1], "hex");
+    const actual = crypto.scryptSync(String(password || ""), salt, expected.length, {
+      N: 16384,
+      r: 8,
+      p: 1,
+      maxmem: 64 * 1024 * 1024
+    });
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch (error) {
+    return false;
+  }
+}
+
+function hashResetToken(token) {
+  return crypto.createHash("sha256").update(String(token || "")).digest("hex");
+}
+
+async function readAccount(userId) {
+  const ref = accountRef(userId);
+  if (!ref) return null;
+  const snap = await ref.get();
+  return snap.exists ? snap.data() || {} : null;
+}
+
 function inboxRef(userId) {
   return firestoreDb.collection("inbox").doc(userId).collection("messages");
 }
@@ -1731,23 +1777,206 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Account status: does this user id already have a password?
+  if (url.pathname === "/api/account/status") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    const userId = isValidUserId(url.searchParams.get("userId") || "")
+      ? url.searchParams.get("userId").trim().toLowerCase()
+      : "";
+    if (!userId) {
+      sendJson(res, 400, { ok: false, error: "Invalid userId" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 503, { ok: false, error: "Firestore is not configured" });
+      return;
+    }
+    try {
+      const account = await readAccount(userId);
+      sendJson(res, 200, {
+        ok: true,
+        userId,
+        exists: !!account,
+        hasPassword: !!(account && account.passwordHash)
+      });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
+  // First-time password setup. Allowed only when the account has no password yet.
+  if (url.pathname === "/api/account/set-password") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 65536);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    const resetToken = typeof body.resetToken === "string" ? body.resetToken : "";
+    if (!userId || password.length < 8 || password.length > 256) {
+      sendJson(res, 400, { ok: false, error: "Invalid userId or password" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 503, { ok: false, error: "Firestore is not configured" });
+      return;
+    }
+    try {
+      const ref = accountRef(userId);
+      const existing = await ref.get();
+      const data = existing.exists ? existing.data() || {} : {};
+      if (data.passwordHash) {
+        sendJson(res, 409, { ok: false, error: "Password already set; use change-password" });
+        return;
+      }
+      await ref.set({
+        passwordHash: hashAccountPassword(password),
+        resetTokenHash: resetToken ? hashResetToken(resetToken) : null,
+        passwordSetAt: Date.now(),
+        createdAt: data.createdAt || Date.now()
+      }, { merge: true });
+      sendJson(res, 200, { ok: true, message: "Account password set" });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
+  // Change password using the current password.
+  if (url.pathname === "/api/account/change-password") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 65536);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!userId || currentPassword.length < 8 || newPassword.length < 8) {
+      sendJson(res, 400, { ok: false, error: "Invalid password" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 503, { ok: false, error: "Firestore is not configured" });
+      return;
+    }
+    try {
+      const ref = accountRef(userId);
+      const snap = await ref.get();
+      const data = snap.exists ? snap.data() || {} : {};
+      if (!data.passwordHash || !verifyAccountPassword(currentPassword, data.passwordHash)) {
+        sendJson(res, 401, { ok: false, error: "Current password is incorrect" });
+        return;
+      }
+      await ref.set({
+        passwordHash: hashAccountPassword(newPassword),
+        passwordSetAt: Date.now()
+      }, { merge: true });
+      sendJson(res, 200, { ok: true, message: "Password changed" });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
+  // Reset password using a recovery-code-derived reset token.
+  if (url.pathname === "/api/account/reset-password") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 65536);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const resetToken = typeof body.resetToken === "string" ? body.resetToken : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    if (!userId || !resetToken || newPassword.length < 8) {
+      sendJson(res, 400, { ok: false, error: "Invalid reset request" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 503, { ok: false, error: "Firestore is not configured" });
+      return;
+    }
+    try {
+      const ref = accountRef(userId);
+      const snap = await ref.get();
+      const data = snap.exists ? snap.data() || {} : {};
+      if (!data.resetTokenHash || data.resetTokenHash !== hashResetToken(resetToken)) {
+        sendJson(res, 401, { ok: false, error: "Recovery proof is invalid or expired" });
+        return;
+      }
+      await ref.set({
+        passwordHash: hashAccountPassword(newPassword),
+        passwordSetAt: Date.now()
+      }, { merge: true });
+      sendJson(res, 200, { ok: true, message: "Password reset successfully" });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
   res.writeHead(404);
   res.end("Not Found");
 });
 
 const wss = new WebSocketServer({ noServer: true });
 
-server.on("upgrade", (req, socket, head) => {
+server.on("upgrade", async (req, socket, head) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   if (parsedUrl.pathname !== "/chat") {
     socket.destroy();
     return;
   }
 
-  const userId = (parsedUrl.searchParams.get("userId") || "").trim();
-  if (!userId) {
+  const userId = (parsedUrl.searchParams.get("userId") || "").trim().toLowerCase();
+  if (!isValidUserId(userId)) {
     socket.destroy();
     return;
+  }
+
+  // Accounts with a password require proof on every connection. Legacy accounts without a
+  // password keep working until the user sets one.
+  try {
+    const account = await readAccount(userId);
+    if (account && account.passwordHash) {
+      const authHeader = typeof req.headers.authorization === "string"
+        ? req.headers.authorization
+        : "";
+      const token = authHeader.startsWith("Bearer ")
+        ? authHeader.slice("Bearer ".length).trim()
+        : "";
+      if (!verifyAccountPassword(token, account.passwordHash)) {
+        socket.write("HTTP/1.1 401 Unauthorized\\r\\n\\r\\n");
+        socket.destroy();
+        return;
+      }
+    }
+  } catch (error) {
+    // If Firestore is temporarily unavailable, do not lock everyone out.
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
