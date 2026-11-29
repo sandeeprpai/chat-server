@@ -5,7 +5,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 // Bump this when deploying so /health confirms which server version Render is running.
-const RELAY_VERSION = 17;
+const RELAY_VERSION = 18;
 // Set this in Render before using /admin/clients.
 // Example: ADMIN_TOKEN=change-me-to-a-long-random-value
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
@@ -177,6 +177,20 @@ function verifyAccountPassword(password, stored) {
   } catch (error) {
     return false;
   }
+}
+
+// HTTP write endpoints can reuse the same account proof the WebSocket upgrade checks.
+// Accounts created before passwords existed remain allowed until a password is set.
+async function isAccountRequestAuthorized(req, userId) {
+  const account = await readAccount(userId);
+  if (!account || !account.passwordHash) return true;
+  const authHeader = typeof req.headers.authorization === "string"
+    ? req.headers.authorization
+    : "";
+  const token = authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  return verifyAccountPassword(token, account.passwordHash);
 }
 
 function hashResetToken(token) {
@@ -1770,6 +1784,45 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const deletedVersions = await deleteStoredObject(key);
+      sendJson(res, 200, { ok: true, key, deletedVersions });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
+  // Remove a chat attachment only after the receiver verified a shared sancilchat copy.
+  if (url.pathname === "/api/file/delete") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Cloud storage is not configured on the server" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const scope = chatAlbumScope(userId, peerId);
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    if (!scope || !isValidScopedObjectKey(scope, key, "chat")) {
+      sendJson(res, 400, { ok: false, error: "Invalid chat file key for this chat" });
+      return;
+    }
+    try {
+      if (!(await isAccountRequestAuthorized(req, userId))) {
+        sendJson(res, 401, { ok: false, error: "Account password is required" });
+        return;
+      }
+      const deletedVersions = await deleteStoredObject(key);
+      log(objectEvent("chat", "delete"), { userId, peerId, scope, key, deletedVersions });
       sendJson(res, 200, { ok: true, key, deletedVersions });
     } catch (error) {
       sendJson(res, 502, { ok: false, error: error.message });
