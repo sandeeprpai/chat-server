@@ -5,7 +5,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 // Bump this when deploying so /health confirms which server version Render is running.
-const RELAY_VERSION = 18;
+const RELAY_VERSION = 19;
 // Set this in Render before using /admin/clients.
 // Example: ADMIN_TOKEN=change-me-to-a-long-random-value
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
@@ -1592,7 +1592,13 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.cipher === "string") payload.cipher = body.cipher.slice(0, 8000);
     }
     try {
-      const delivered = deliverOrQueue(peerId, JSON.stringify(payload));
+      // Wait for the durable inbox write before telling the sender "sent". A fire-and-forget
+      // write could be cut off when the free relay sleeps right after answering this request,
+      // which left the text in Firestore but lost the photo's one metadata signal.
+      const delivered = deliverOrQueue(peerId, JSON.stringify(payload), { skipInbox: true });
+      if (!delivered) {
+        await persistInboxAndNotify(peerId, payload);
+      }
       log("cloud_file_notify", { from: userId, to: peerId, delivered, transferId });
       sendJson(res, 200, { ok: true, delivered });
     } catch (error) {
@@ -2096,7 +2102,7 @@ function queueKey(payload) {
   return `${payload.from}|${payload.to}|${payload.messageId}`;
 }
 
-function deliverOrQueue(toId, rawPayload) {
+function deliverOrQueue(toId, rawPayload, options) {
   const targets = clients.get(toId);
   let delivered = false;
   let parsed = null;
@@ -2144,7 +2150,8 @@ function deliverOrQueue(toId, rawPayload) {
     // Chat rows and cloud-file metadata go to the durable inbox: text can replay safely, and a
     // B2 object needs its one small metadata signal to survive a relay sleep/restart. Presence,
     // blocks and calls stay real-time-only so a reopened app does not replay stale signals.
-    if (parsed && (parsed.type === "chat" || parsed.type === "cloud_file")) {
+    if (!(options && options.skipInbox) && parsed
+        && (parsed.type === "chat" || parsed.type === "cloud_file")) {
       persistInboxAndNotify(toId, parsed).catch((error) => {
         log("inbox_write_failed", {
           toId,
