@@ -5,7 +5,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 // Bump this when deploying so /health confirms which server version Render is running.
-const RELAY_VERSION = 19;
+const RELAY_VERSION = 20;
 // Set this in Render before using /admin/clients.
 // Example: ADMIN_TOKEN=change-me-to-a-long-random-value
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
@@ -51,6 +51,11 @@ const STORAGE_REGION = process.env.B2_REGION || process.env.R2_REGION
 // Also caps large chat attachments; the app keeps files <= 10 MB on the relay path.
 const MAX_ALBUM_UPLOAD_BYTES = parseInt(process.env.MAX_ALBUM_UPLOAD_BYTES || "52428800", 10);
 const MAX_ALBUM_MANIFEST_BYTES = 1024 * 1024;
+// The app update APK and its tiny manifest live in the same B2/R2 bucket as albums.
+// Publishing is admin-only; clients receive short-lived signed GET URLs only.
+const APP_UPDATE_APK_KEY = process.env.APP_UPDATE_APK_KEY || "app/sancil-chat.apk";
+const APP_UPDATE_MANIFEST_KEY = process.env.APP_UPDATE_MANIFEST_KEY || "app/update.json";
+const MAX_APP_UPDATE_BYTES = parseInt(process.env.MAX_APP_UPDATE_BYTES || "104857600", 10);
 // Files at least 25 MiB are uploaded as up to 5 parallel parts. S3-compatible storage
 // requires every non-final multipart part to be at least 5 MiB, so smaller files keep the
 // simpler single PUT path.
@@ -862,6 +867,26 @@ function respondDownloadUrl(res, options) {
   });
 }
 
+function parseAppUpdateManifest(raw) {
+  const manifest = JSON.parse(raw);
+  const versionCode = Number(manifest.versionCode);
+  if (!Number.isInteger(versionCode) || versionCode <= 0) {
+    throw new Error("Invalid update versionCode");
+  }
+  const apkKey = typeof manifest.apkKey === "string" ? manifest.apkKey : APP_UPDATE_APK_KEY;
+  if (apkKey !== APP_UPDATE_APK_KEY || apkKey.includes("..")) {
+    throw new Error("Invalid update APK key");
+  }
+  return {
+    versionCode,
+    versionName: typeof manifest.versionName === "string" ? manifest.versionName : `v${versionCode}`,
+    notes: typeof manifest.notes === "string" ? manifest.notes.slice(0, 1000) : "",
+    size: Number(manifest.size) > 0 ? Number(manifest.size) : 0,
+    apkKey,
+    updatedAt: typeof manifest.updatedAt === "string" ? manifest.updatedAt : ""
+  };
+}
+
 function buildHealthFeatures() {
   const features = [
     "admin_clients", "admin_blocks", "admin_unblock", "admin_signals", "signal_logs",
@@ -869,7 +894,7 @@ function buildHealthFeatures() {
     "album_chat_scoped", "album_multipart_upload", "chat_file_cloud_b2",
     "album_presigned_url_fixed", "album_delete_all_versions",
     "presence_authoritative_last_seen", "socket_aware_file_routing",
-    "e2ee_opaque_payload", "personal_cloud_vault"
+    "e2ee_opaque_payload", "personal_cloud_vault", "app_update_b2"
   ];
   if (fcmMessaging) features.push("fcm_push");
   if (firestoreDb) features.push("firestore_inbox");
@@ -901,6 +926,128 @@ const server = http.createServer(async (req, res) => {
         ? firebaseInitError
         : null
     });
+    return;
+  }
+
+  // B2-backed app updates. The client only gets a signed download URL after a newer manifest
+  // is found; publishing the APK/manifest requires the relay admin token.
+  if (url.pathname === "/api/app/update") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 200, { ok: true, available: false, reason: "cloud_not_configured" });
+      return;
+    }
+    const currentVersion = Number(url.searchParams.get("currentVersion") || 0);
+    try {
+      const result = await s3Request("GET", APP_UPDATE_MANIFEST_KEY, null, "application/json", {});
+      if (result.status === 404) {
+        sendJson(res, 200, { ok: true, available: false, reason: "no_manifest" });
+        return;
+      }
+      if (result.status < 200 || result.status >= 300) {
+        sendJson(res, 502, { ok: false, error: `Manifest fetch failed (${result.status})` });
+        return;
+      }
+      const manifest = parseAppUpdateManifest(result.body);
+      const available = Number.isFinite(currentVersion) && manifest.versionCode > currentVersion;
+      sendJson(res, 200, {
+        ok: true,
+        available,
+        versionCode: manifest.versionCode,
+        versionName: manifest.versionName,
+        notes: manifest.notes,
+        size: manifest.size,
+        updatedAt: manifest.updatedAt,
+        downloadUrl: available
+          ? s3PresignUrl("GET", APP_UPDATE_APK_KEY, 900, "application/vnd.android.package-archive")
+          : "",
+        expiresIn: available ? 900 : 0
+      });
+    } catch (error) {
+      sendJson(res, 200, { ok: true, available: false, reason: "invalid_manifest" });
+    }
+    return;
+  }
+
+  // Admin: returns a signed PUT URL for the fixed update APK object in B2.
+  if (url.pathname === "/api/app/update/upload-url") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED || !isAdminAuthorized(req)) {
+      sendJson(res, 403, { ok: false, error: "Admin token required" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const size = Number(body.size);
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_APP_UPDATE_BYTES) {
+      sendJson(res, 400, { ok: false, error: "Invalid APK size" });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      key: APP_UPDATE_APK_KEY,
+      uploadUrl: s3PresignUrl("PUT", APP_UPDATE_APK_KEY, 900, "application/vnd.android.package-archive"),
+      expiresIn: 900
+    });
+    return;
+  }
+
+  // Admin: publishes the manifest after the APK is uploaded, which makes it visible to clients.
+  if (url.pathname === "/api/app/update/publish") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED || !isAdminAuthorized(req)) {
+      sendJson(res, 403, { ok: false, error: "Admin token required" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const versionCode = Number(body.versionCode);
+    const versionName = typeof body.versionName === "string" ? body.versionName.trim() : "";
+    const size = Number(body.size);
+    if (!Number.isInteger(versionCode) || versionCode <= 0 || versionName.length === 0
+        || versionName.length > 40 || !Number.isFinite(size) || size <= 0) {
+      sendJson(res, 400, { ok: false, error: "Invalid update manifest" });
+      return;
+    }
+    const manifest = {
+      versionCode,
+      versionName,
+      notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : "",
+      size,
+      apkKey: APP_UPDATE_APK_KEY,
+      updatedAt: nowIso(Date.now())
+    };
+    try {
+      const result = await s3Request("PUT", APP_UPDATE_MANIFEST_KEY,
+        JSON.stringify(manifest), "application/json", {});
+      if (result.status < 200 || result.status >= 300) {
+        sendJson(res, 502, { ok: false, error: `Manifest publish failed (${result.status})` });
+        return;
+      }
+      log("app_update_published", { versionCode, versionName, size, key: APP_UPDATE_APK_KEY });
+      sendJson(res, 200, { ok: true, manifest });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
     return;
   }
 
