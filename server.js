@@ -962,7 +962,7 @@ const server = http.createServer(async (req, res) => {
         size: manifest.size,
         updatedAt: manifest.updatedAt,
         downloadUrl: available
-          ? s3PresignUrl("GET", APP_UPDATE_APK_KEY, 900, "application/vnd.android.package-archive")
+          ? s3PresignUrl("GET", APP_UPDATE_APK_KEY, 900)
           : "",
         expiresIn: available ? 900 : 0
       });
