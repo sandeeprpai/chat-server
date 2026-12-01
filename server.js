@@ -230,9 +230,10 @@ async function persistInboxAndNotify(toId, payload) {
     createdAt: timestamp,
     updatedAt: Date.now()
   }, { merge: true });
-  // Album activity rows are deliberately silent in chat, so they should not ring the phone.
-  // They still wait in the inbox and appear after the app opens.
-  if (!silent) {
+  // Only real chat messages and cloud-file metadata should ring the phone. Relationship and
+  // identity signals are durable but must not produce a "New message" push notification.
+  const pushType = payload && (payload.type === "chat" || payload.type === "cloud_file");
+  if (pushType && !silent) {
     await sendFcmPush(toId, payload);
   }
 }
@@ -2294,11 +2295,18 @@ function deliverOrQueue(toId, rawPayload, options) {
       queue.splice(0, queue.length - MAX_PENDING_MESSAGES);
     }
 
-    // Chat rows and cloud-file metadata go to the durable inbox: text can replay safely, and a
-    // B2 object needs its one small metadata signal to survive a relay sleep/restart. Presence,
-    // blocks and calls stay real-time-only so a reopened app does not replay stale signals.
-    if (!(options && options.skipInbox) && parsed
-        && (parsed.type === "chat" || parsed.type === "cloud_file")) {
+    // Durable inbox: chat text, cloud-file metadata and relationship events survive a relay
+    // sleep/restart. Presence, calls and raw block signals stay real-time-only so a reopened
+    // app never replays stale state.
+    const durableType = parsed && (
+      parsed.type === "chat" || parsed.type === "cloud_file"
+      || parsed.type === "identity_update"
+      || String(parsed.type || "").startsWith("friend_")
+      || parsed.type === "blocked_by_peer" || parsed.type === "unblocked_by_peer"
+      || parsed.type === "admin_unblock"
+      || parsed.type === "unsend" || parsed.type === "reaction"
+      || parsed.type === "pin" || parsed.type === "receipt_request");
+    if (!(options && options.skipInbox) && durableType) {
       persistInboxAndNotify(toId, parsed).catch((error) => {
         log("inbox_write_failed", {
           toId,
