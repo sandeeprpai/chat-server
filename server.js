@@ -1121,6 +1121,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const userId = url.searchParams.get("userId") || "";
+    const deviceId = (url.searchParams.get("deviceId") || "default").trim().slice(0, 64) || "default";
     if (!isValidUserId(userId)) {
       sendJson(res, 400, { ok: false, error: "Invalid userId" });
       return;
@@ -1137,9 +1138,10 @@ const server = http.createServer(async (req, res) => {
       const messages = [];
       for (const doc of snapshot.docs) {
         const data = doc.data();
-        if (data && data.payload) {
-          messages.push({ id: doc.id, payload: data.payload });
-        }
+        if (!data || !data.payload) continue;
+        const acked = Array.isArray(data.ackedDevices) ? data.ackedDevices : [];
+        if (acked.indexOf(deviceId) >= 0) continue;
+        messages.push({ id: doc.id, payload: data.payload });
       }
       sendJson(res, 200, { ok: true, enabled: true, messages });
     } catch (error) {
@@ -1161,6 +1163,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const deviceId = (typeof body.deviceId === "string" && body.deviceId.trim())
+      ? body.deviceId.trim().slice(0, 64) : "default";
     const ids = Array.isArray(body.messageIds) ? body.messageIds : [];
     if (!userId || ids.length === 0 || ids.length > 1000) {
       sendJson(res, 400, { ok: false, error: "Invalid ack request" });
@@ -1173,10 +1177,25 @@ const server = http.createServer(async (req, res) => {
     try {
       const ref = inboxRef(userId);
       const validIds = ids.filter((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id));
+      // Device list for this account, used to decide when a doc is fully acked.
+      const deviceSnap = await firestoreDb.collection("fcmTokens").doc(userId)
+        .collection("devices").get();
+      const deviceCount = Math.max(1, deviceSnap.size);
       for (let i = 0; i < validIds.length; i += 500) {
-        const batch = firestoreDb.batch();
-        validIds.slice(i, i + 500).forEach((id) => batch.delete(ref.doc(id)));
-        await batch.commit();
+        const chunk = validIds.slice(i, i + 500);
+        for (const id of chunk) {
+          const docRef = ref.doc(id);
+          const snap = await docRef.get();
+          if (!snap.exists) continue;
+          const data = snap.data() || {};
+          const acked = Array.isArray(data.ackedDevices) ? data.ackedDevices.slice() : [];
+          if (acked.indexOf(deviceId) < 0) acked.push(deviceId);
+          if (acked.length >= deviceCount) {
+            await docRef.delete();
+          } else {
+            await docRef.update({ ackedDevices: acked, updatedAt: Date.now() });
+          }
+        }
       }
       sendJson(res, 200, { ok: true, enabled: true, acknowledged: validIds.length });
     } catch (error) {
@@ -1836,6 +1855,69 @@ const server = http.createServer(async (req, res) => {
       uploadId: body.uploadId,
       kind: "chat"
     });
+    return;
+  }
+
+  // Lists already-uploaded parts of an in-flight multipart upload so a retry can skip them
+  // instead of re-uploading everything (multipart resume).
+  if (url.pathname === "/api/chat-file/list-parts") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    if (!CLOUD_CONFIGURED) {
+      sendJson(res, 503, { ok: false, error: "Cloud storage is not configured on the server" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    const uploadId = typeof body.uploadId === "string" ? body.uploadId.trim() : "";
+    const scope = chatAlbumScope(userId, peerId);
+    if (!scope || !isValidScopedObjectKey(scope, key, "chat") || !isValidUploadId(uploadId)) {
+      sendJson(res, 400, { ok: false, error: "Invalid list-parts request" });
+      return;
+    }
+    try {
+      const parts = [];
+      let marker = "";
+      let truncated = true;
+      while (truncated) {
+        const params = { uploadId };
+        if (marker) params["part-number-marker"] = marker;
+        const listed = await s3Request("GET", key, null, "application/octet-stream", params);
+        if (listed.status < 200 || listed.status >= 300) {
+          sendJson(res, 502, { ok: false, error: "ListParts failed (" + listed.status + ")" });
+          return;
+        }
+        const partBlocks = String(listed.body || "").match(/<Part>[\s\S]*?<\/Part>/g) || [];
+        for (const block of partBlocks) {
+          const numMatch = block.match(/<PartNumber>(\d+)<\/PartNumber>/);
+          const etagMatch = block.match(/<ETag>([\s\S]*?)<\/ETag>/);
+          if (numMatch && etagMatch) {
+            parts.push({
+              partNumber: Number(numMatch[1]),
+              etag: xmlText(etagMatch[1]).trim()
+            });
+          }
+        }
+        const truncMatch = String(listed.body || "").match(/<IsTruncated>(true|false)<\/IsTruncated>/i);
+        truncated = truncMatch ? truncMatch[1].toLowerCase() === "true" : false;
+        const nextMatch = String(listed.body || "").match(/<NextPartNumberMarker>(\d+)<\/NextPartNumberMarker>/);
+        marker = nextMatch ? nextMatch[1] : "";
+        if (truncated && !marker) break;
+      }
+      sendJson(res, 200, { ok: true, key, uploadId, parts });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
     return;
   }
 
