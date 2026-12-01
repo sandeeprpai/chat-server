@@ -1204,6 +1204,72 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Read-state sync: last-read timestamp per user per peer, synced across devices.
+  if (url.pathname === "/api/read-state/upload") {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, 1024);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
+      return;
+    }
+    const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
+    const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const lastReadAt = Number(body.lastReadAt) || 0;
+    if (!userId || !peerId || userId === peerId) {
+      sendJson(res, 400, { ok: false, error: "Invalid userId or peerId" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 200, { ok: true, enabled: false });
+      return;
+    }
+    try {
+      await firestoreDb.collection("readState").doc(userId).collection("peers").doc(peerId).set({
+        lastReadAt,
+        updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+      sendJson(res, 200, { ok: true, enabled: true });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
+  if (url.pathname === "/api/read-state/get") {
+    if (req.method !== "GET") {
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+    const userId = isValidUserId(url.searchParams.get("userId") || "") ? url.searchParams.get("userId").trim().toLowerCase() : "";
+    if (!userId) {
+      sendJson(res, 400, { ok: false, error: "Invalid userId" });
+      return;
+    }
+    if (!firestoreDb) {
+      sendJson(res, 200, { ok: true, lastReadAtMap: {} });
+      return;
+    }
+    try {
+      const snapshot = await firestoreDb.collection("readState").doc(userId).collection("peers").get();
+      const lastReadAtMap = {};
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        if (data && typeof data.lastReadAt === "number") {
+          lastReadAtMap[doc.id] = data.lastReadAt;
+        }
+      });
+      sendJson(res, 200, { ok: true, enabled: true, lastReadAtMap });
+    } catch (error) {
+      sendJson(res, 502, { ok: false, error: error.message });
+    }
+    return;
+  }
+
   // Authoritative last-seen time. The app compares this with any locally stored value and keeps
   // the newest, so a delayed/offline presence signal can never turn into "last seen now".
   if (url.pathname === "/api/presence/last-seen") {
