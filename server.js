@@ -240,48 +240,68 @@ async function persistInboxAndNotify(toId, payload) {
 
 async function sendFcmPush(toId, payload) {
   if (!fcmMessaging || !firestoreDb) return false;
-  const tokenDoc = await firestoreDb.collection("fcmTokens").doc(toId).get();
-  const token = tokenDoc.exists ? tokenDoc.data().token : "";
-  if (!token) {
+  const deviceSnap = await firestoreDb.collection("fcmTokens").doc(toId)
+    .collection("devices").get();
+  const tokens = [];
+  deviceSnap.forEach((doc) => {
+    const t = doc.data() && doc.data().token;
+    if (t) tokens.push(t);
+  });
+  // Backwards compat: older clients stored a single token on the parent doc.
+  if (tokens.length === 0) {
+    const legacy = await firestoreDb.collection("fcmTokens").doc(toId).get();
+    const t = legacy.exists ? legacy.data().token : "";
+    if (t) tokens.push(t);
+  }
+  if (tokens.length === 0) {
     log("fcm_no_token", { toId });
     return false;
   }
 
   // Deliberately generic. Full message text stays in the relay inbox and is deleted after the
   // app confirms it stored the message; FCM is only a doorbell.
-  const message = {
-    token,
-    notification: {
-      title: "Sancil Chat",
-      body: "New message"
-    },
-    data: {
-      type: "chat_sync",
-      from: String(payload.from || ""),
-      messageId: String(payload.messageId || ""),
-      timestamp: String(payload.timestamp || "")
-    },
-    android: {
-      priority: "high",
+  let anySent = false;
+  for (const t of tokens) {
+    const message = {
+      token: t,
       notification: {
-        channelId: "sancil_chat_msg_channel",
-        sound: "default"
+        title: "Sancil Chat",
+        body: "New message"
+      },
+      data: {
+        type: "chat_sync",
+        from: String(payload.from || ""),
+        messageId: String(payload.messageId || ""),
+        timestamp: String(payload.timestamp || "")
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "sancil_chat_msg_channel",
+          sound: "default"
+        }
       }
+    };
+    try {
+      await fcmMessaging.send(message);
+      anySent = true;
+      log("fcm_sent", { toId, messageId: String(payload.messageId || "") });
+    } catch (error) {
+      const code = error && error.code ? error.code : "";
+      if (code.includes("registration-token-not-registered") || code.includes("invalid-argument")) {
+        // Remove the stale device token.
+        const devices = await firestoreDb.collection("fcmTokens").doc(toId)
+          .collection("devices").get();
+        devices.forEach((doc) => {
+          if (doc.data() && doc.data().token === t) {
+            doc.ref.delete().catch(() => {});
+          }
+        });
+      }
+      log("fcm_send_failed", { toId, code });
     }
-  };
-
-  try {
-    await fcmMessaging.send(message);
-    log("fcm_sent", { toId, messageId: String(payload.messageId || "") });
-    return true;
-  } catch (error) {
-    const code = error && error.code ? error.code : "";
-    if (code.includes("registration-token-not-registered") || code.includes("invalid-argument")) {
-      await firestoreDb.collection("fcmTokens").doc(toId).delete().catch(() => {});
-    }
-    log("fcm_send_failed", { toId, code });
-    return false;
   }
+  return anySent;
 }
 
 async function flushFirestoreInbox(userId, ws) {
@@ -1067,6 +1087,8 @@ const server = http.createServer(async (req, res) => {
     }
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const token = typeof body.token === "string" ? body.token.trim() : "";
+    const deviceId = typeof body.deviceId === "string" && body.deviceId.trim()
+      ? body.deviceId.trim().slice(0, 64) : "default";
     if (!userId || !token || token.length > 4096) {
       sendJson(res, 400, { ok: false, error: "Invalid userId or FCM token" });
       return;
@@ -1076,11 +1098,14 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     try {
-      await firestoreDb.collection("fcmTokens").doc(userId).set({
-        token,
-        platform: typeof body.platform === "string" ? body.platform : "android",
-        updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp()
-      }, { merge: true });
+      // Per-device tokens so a message can reach every device of a multi-device account.
+      await firestoreDb.collection("fcmTokens").doc(userId)
+        .collection("devices").doc(deviceId).set({
+          token,
+          platform: typeof body.platform === "string" ? body.platform : "android",
+          deviceId,
+          updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
       sendJson(res, 200, { ok: true, enabled: true });
     } catch (error) {
       sendJson(res, 502, { ok: false, error: error.message });
@@ -2386,6 +2411,10 @@ wss.on("connection", (ws) => {
     payload.from = userId;
     if (!payload.timestamp) {
       payload.timestamp = Date.now();
+    }
+    // Authoritative relay time for cross-device ordering. Clients sort by this when present.
+    if (!payload.serverTs) {
+      payload.serverTs = Date.now();
     }
 
     if (type === "blocked_by_peer" || type === "unblocked_by_peer") {
