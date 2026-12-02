@@ -2437,13 +2437,11 @@ function registerClient(userId, ws) {
 function unregisterClient(userId, ws) {
   const set = clients.get(userId);
   if (!set) {
-    recordLastSeen(userId);
     return;
   }
   set.delete(ws);
   if (set.size === 0) {
     clients.delete(userId);
-    recordLastSeen(userId);
   }
 }
 
@@ -2563,7 +2561,6 @@ function flushPending(userId, ws) {
 wss.on("connection", (ws) => {
   const userId = ws.userId;
   registerClient(userId, ws);
-  recordLastSeen(userId);
   flushPending(userId, ws);
   flushFirestoreInbox(userId, ws);
 
@@ -2593,6 +2590,11 @@ wss.on("connection", (ws) => {
     if (!toId) {
       log("dropped_no_to", { from: userId, type });
       return;
+    }
+
+    // Only update lastSeenAt when active user interaction or explicit foreground presence occurs
+    if (type === "chat" || (type === "presence" && payload.state === "online")) {
+      recordLastSeen(userId, payload.timestamp || Date.now());
     }
 
     // Ensure sender ID matches authenticated connection
