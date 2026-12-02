@@ -5,7 +5,7 @@ const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 3000;
 // Bump this when deploying so /health confirms which server version Render is running.
-const RELAY_VERSION = 20;
+const RELAY_VERSION = 22;
 // Set this in Render before using /admin/clients.
 // Example: ADMIN_TOKEN=change-me-to-a-long-random-value
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
@@ -36,6 +36,36 @@ const STORAGE_SECRET_ACCESS_KEY = process.env.B2_APPLICATION_KEY || process.env.
 const STORAGE_ENDPOINT = (process.env.B2_ENDPOINT || process.env.R2_ENDPOINT || LEGACY_R2_ENDPOINT)
   .replace(/\/+$/, "");
 
+// Tigris & ImageKit multi-cloud support (side-by-side with B2)
+const TIGRIS_BUCKET = process.env.TIGRIS_BUCKET || "";
+const TIGRIS_ACCESS_KEY_ID = process.env.TIGRIS_KEY_ID || "";
+const TIGRIS_SECRET_ACCESS_KEY = process.env.TIGRIS_SECRET_KEY || "";
+const TIGRIS_ENDPOINT = (process.env.TIGRIS_ENDPOINT || "").replace(/\/+$/, "");
+const TIGRIS_REGION = process.env.TIGRIS_REGION || "auto";
+
+const IMAGEKIT_PUBLIC_KEY = process.env.IMAGEKIT_PUBLIC_KEY || "";
+const IMAGEKIT_PRIVATE_KEY = process.env.IMAGEKIT_PRIVATE_KEY || "";
+const IMAGEKIT_URL_ENDPOINT = process.env.IMAGEKIT_URL_ENDPOINT || "";
+
+function getStorageConfig(provider) {
+  if (provider === "tigris" && TIGRIS_ENDPOINT && TIGRIS_ACCESS_KEY_ID && TIGRIS_SECRET_ACCESS_KEY && TIGRIS_BUCKET) {
+    return {
+      bucket: TIGRIS_BUCKET,
+      accessKeyId: TIGRIS_ACCESS_KEY_ID,
+      secretAccessKey: TIGRIS_SECRET_ACCESS_KEY,
+      endpoint: TIGRIS_ENDPOINT,
+      region: TIGRIS_REGION
+    };
+  }
+  return {
+    bucket: STORAGE_BUCKET,
+    accessKeyId: STORAGE_ACCESS_KEY_ID,
+    secretAccessKey: STORAGE_SECRET_ACCESS_KEY,
+    endpoint: STORAGE_ENDPOINT,
+    region: STORAGE_REGION
+  };
+}
+
 function inferStorageRegion(endpoint) {
   try {
     const host = new URL(endpoint).hostname;
@@ -63,14 +93,19 @@ const ALBUM_MULTIPART_MAX_PARTS = 5;
 const ALBUM_MULTIPART_MIN_PART_BYTES = 5 * 1024 * 1024;
 const ALBUM_MULTIPART_THRESHOLD_BYTES =
   ALBUM_MULTIPART_MAX_PARTS * ALBUM_MULTIPART_MIN_PART_BYTES;
-const CLOUD_CONFIGURED = Boolean(STORAGE_ENDPOINT && STORAGE_ACCESS_KEY_ID
-  && STORAGE_SECRET_ACCESS_KEY && STORAGE_BUCKET);
+const CLOUD_CONFIGURED = Boolean(
+  (STORAGE_ENDPOINT && STORAGE_ACCESS_KEY_ID && STORAGE_SECRET_ACCESS_KEY && STORAGE_BUCKET) ||
+  (TIGRIS_ENDPOINT && TIGRIS_ACCESS_KEY_ID && TIGRIS_SECRET_ACCESS_KEY && TIGRIS_BUCKET) ||
+  (IMAGEKIT_PUBLIC_KEY && IMAGEKIT_PRIVATE_KEY && IMAGEKIT_URL_ENDPOINT)
+);
 
 function storageProviderName() {
   try {
-    const host = new URL(STORAGE_ENDPOINT).hostname.toLowerCase();
-    if (host.includes("backblazeb2.com")) return "Backblaze B2";
-    if (host.includes("r2.cloudflarestorage.com")) return "Cloudflare R2";
+    const providers = [];
+    if (STORAGE_ENDPOINT) providers.push("Backblaze B2");
+    if (TIGRIS_ENDPOINT) providers.push("Tigris S3");
+    if (IMAGEKIT_URL_ENDPOINT) providers.push("ImageKit.io");
+    return providers.length > 0 ? providers.join(", ") : "S3-compatible storage";
   } catch (_) {
   }
   return "S3-compatible storage";
@@ -477,7 +512,7 @@ function readJsonBody(req, maxBytes = 4096) {
   });
 }
 
-// --- S3-compatible Signature V4 helpers (no extra npm dependencies) ---
+// --- S3-compatible Signature V4 helpers (supports multi-provider: B2 and Tigris) ---
 
 function sha256Hex(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -487,9 +522,9 @@ function hmacSha256(key, value) {
   return crypto.createHmac("sha256", key).update(value).digest();
 }
 
-function s3SigningKey(secret, dateStamp) {
+function s3SigningKey(secret, dateStamp, region) {
   let key = hmacSha256(`AWS4${secret}`, dateStamp);
-  key = hmacSha256(key, STORAGE_REGION);
+  key = hmacSha256(key, region || STORAGE_REGION);
   key = hmacSha256(key, "s3");
   return hmacSha256(key, "aws4_request");
 }
@@ -511,18 +546,21 @@ function s3CanonicalQuery(params) {
   return entries.map(([name, value]) => `${s3Encode(name)}=${s3Encode(value)}`).join("&");
 }
 
-function s3CanonicalUri(key) {
+function s3CanonicalUri(key, provider) {
+  const cfg = getStorageConfig(provider);
   const safeKey = String(key || "").replace(/^\/+/, "");
-  return "/" + s3Encode(STORAGE_BUCKET) + "/" + safeKey.split("/").map(s3Encode).join("/");
+  return "/" + s3Encode(cfg.bucket) + "/" + safeKey.split("/").map(s3Encode).join("/");
 }
 
-function s3Host() {
-  return new URL(STORAGE_ENDPOINT).host;
+function s3Host(provider) {
+  const cfg = getStorageConfig(provider);
+  return new URL(cfg.endpoint).host;
 }
 
-function s3Url(key, queryParams) {
+function s3Url(key, queryParams, provider) {
+  const cfg = getStorageConfig(provider);
   const query = s3CanonicalQuery(queryParams);
-  return new URL(STORAGE_ENDPOINT + s3CanonicalUri(key) + (query ? "?" + query : ""));
+  return new URL(cfg.endpoint + s3CanonicalUri(key, provider) + (query ? "?" + query : ""));
 }
 
 function s3Timestamp() {
@@ -533,15 +571,16 @@ function s3Timestamp() {
   };
 }
 
-function s3PresignUrl(method, key, expiresSeconds, contentType, extraParams) {
+function s3PresignUrl(method, key, expiresSeconds, contentType, extraParams, provider) {
+  const cfg = getStorageConfig(provider);
   const { amzDate, dateStamp } = s3Timestamp();
-  const host = s3Host();
+  const host = s3Host(provider);
   const headers = contentType ? { "content-type": contentType, host } : { host };
   const signedHeaders = Object.keys(headers).sort();
   const canonicalHeaders = signedHeaders
     .map((name) => `${name}:${String(headers[name]).trim()}\n`)
     .join("");
-  const credential = `${STORAGE_ACCESS_KEY_ID}/${dateStamp}/${STORAGE_REGION}/s3/aws4_request`;
+  const credential = `${cfg.accessKeyId}/${dateStamp}/${cfg.region}/s3/aws4_request`;
   const params = [
     ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
     // AWS SDKs add this to presigned URLs; B2's examples include it too. The client never
@@ -561,7 +600,7 @@ function s3PresignUrl(method, key, expiresSeconds, contentType, extraParams) {
   const canonicalQuery = s3CanonicalQuery(params);
   const canonicalRequest = [
     method,
-    s3CanonicalUri(key),
+    s3CanonicalUri(key, provider),
     canonicalQuery,
     canonicalHeaders,
     signedHeaders.join(";"),
@@ -570,22 +609,23 @@ function s3PresignUrl(method, key, expiresSeconds, contentType, extraParams) {
   const stringToSign = [
     "AWS4-HMAC-SHA256",
     amzDate,
-    `${dateStamp}/${STORAGE_REGION}/s3/aws4_request`,
+    `${dateStamp}/${cfg.region}/s3/aws4_request`,
     sha256Hex(canonicalRequest)
   ].join("\n");
   const signature = crypto
-    .createHmac("sha256", s3SigningKey(STORAGE_SECRET_ACCESS_KEY, dateStamp))
+    .createHmac("sha256", s3SigningKey(cfg.secretAccessKey, dateStamp, cfg.region))
     .update(stringToSign)
     .digest("hex");
-  return `${STORAGE_ENDPOINT}${s3CanonicalUri(key)}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  return `${cfg.endpoint}${s3CanonicalUri(key, provider)}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
-function s3SignedHeaders(method, key, body, contentType, queryParams) {
+function s3SignedHeaders(method, key, body, contentType, queryParams, provider) {
+  const cfg = getStorageConfig(provider);
   const { amzDate, dateStamp } = s3Timestamp();
   const payloadHash = sha256Hex(body || "");
   const headers = {
     "content-type": contentType || "application/octet-stream",
-    host: s3Host(),
+    host: s3Host(provider),
     "x-amz-content-sha256": payloadHash,
     "x-amz-date": amzDate
   };
@@ -595,7 +635,7 @@ function s3SignedHeaders(method, key, body, contentType, queryParams) {
     .join("");
   const canonicalRequest = [
     method,
-    s3CanonicalUri(key),
+    s3CanonicalUri(key, provider),
     s3CanonicalQuery(queryParams),
     canonicalHeaders,
     signedHeaders.join(";"),
@@ -604,24 +644,24 @@ function s3SignedHeaders(method, key, body, contentType, queryParams) {
   const stringToSign = [
     "AWS4-HMAC-SHA256",
     amzDate,
-    `${dateStamp}/${STORAGE_REGION}/s3/aws4_request`,
+    `${dateStamp}/${cfg.region}/s3/aws4_request`,
     sha256Hex(canonicalRequest)
   ].join("\n");
   const signature = crypto
-    .createHmac("sha256", s3SigningKey(STORAGE_SECRET_ACCESS_KEY, dateStamp))
+    .createHmac("sha256", s3SigningKey(cfg.secretAccessKey, dateStamp, cfg.region))
     .update(stringToSign)
     .digest("hex");
   headers.Authorization =
-    `AWS4-HMAC-SHA256 Credential=${STORAGE_ACCESS_KEY_ID}/${dateStamp}/${STORAGE_REGION}/s3/aws4_request, ` +
+    `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${dateStamp}/${cfg.region}/s3/aws4_request, ` +
     `SignedHeaders=${signedHeaders.join(";")}, Signature=${signature}`;
   return headers;
 }
 
-function s3Request(method, key, body, contentType, queryParams) {
+function s3Request(method, key, body, contentType, queryParams, provider) {
   return new Promise((resolve, reject) => {
-    const url = s3Url(key, queryParams);
+    const url = s3Url(key, queryParams, provider);
     const payload = body ? Buffer.from(body) : Buffer.alloc(0);
-    const headers = s3SignedHeaders(method, key, payload, contentType, queryParams);
+    const headers = s3SignedHeaders(method, key, payload, contentType, queryParams, provider);
     headers["content-length"] = String(payload.length);
     const transport = url.protocol === "http:" ? http : https;
     const req = transport.request(url, { method, headers }, (res) => {
@@ -710,7 +750,7 @@ function parseObjectVersions(xml, exactKey) {
   return result;
 }
 
-async function deleteStoredObject(key) {
+async function deleteStoredObject(key, provider) {
   let listingOk = false;
   let versions = [];
   try {
@@ -718,7 +758,7 @@ async function deleteStoredObject(key) {
       versions: "",
       prefix: key,
       "max-keys": "1000"
-    });
+    }, provider);
     if (listed.status >= 200 && listed.status < 300) {
       listingOk = true;
       versions = parseObjectVersions(listed.body, key);
@@ -731,7 +771,7 @@ async function deleteStoredObject(key) {
     for (const version of versions) {
       const result = await s3Request("DELETE", key, null, "application/octet-stream", {
         versionId: version.versionId
-      });
+      }, provider);
       if (!(result.status >= 200 && result.status < 300) && result.status !== 404) {
         throw new Error(`Storage version delete failed (${result.status})`);
       }
@@ -742,7 +782,7 @@ async function deleteStoredObject(key) {
     return 0;
   }
 
-  const result = await s3Request("DELETE", key, null, "application/octet-stream");
+  const result = await s3Request("DELETE", key, null, "application/octet-stream", null, provider);
   if ((result.status >= 200 && result.status < 300) || result.status === 404) {
     return 0;
   }
@@ -774,18 +814,18 @@ function objectEvent(kind, name) {
 }
 
 async function respondUploadUrls(res, options) {
-  const { userId, peerId, scope, key, mime, size, kind } = options;
+  const { userId, peerId, scope, key, mime, size, kind, provider } = options;
   if (size < ALBUM_MULTIPART_THRESHOLD_BYTES) {
     // Sign only the host header: the app sends no Content-Type, which keeps presigned
     // PUTs compatible with Backblaze B2 and R2.
-    const uploadUrl = s3PresignUrl("PUT", key, 900);
-    log(objectEvent(kind, "upload_url"), { userId, peerId, scope, size, key });
-    sendJson(res, 200, { ok: true, key, uploadUrl, multipart: false, mime, expiresIn: 900 });
+    const uploadUrl = s3PresignUrl("PUT", key, 900, null, null, provider);
+    log(objectEvent(kind, "upload_url"), { userId, peerId, scope, size, key, provider });
+    sendJson(res, 200, { ok: true, key, uploadUrl, multipart: false, mime, expiresIn: 900, provider });
     return;
   }
 
   try {
-    const created = await s3Request("POST", key, "", "application/octet-stream", { uploads: "" });
+    const created = await s3Request("POST", key, "", "application/octet-stream", { uploads: "" }, provider);
     if (created.status < 200 || created.status >= 300) {
       sendJson(res, 502, { ok: false, error: `Multipart start failed (${created.status})` });
       return;
@@ -807,14 +847,14 @@ async function respondUploadUrls(res, options) {
         uploadUrl: s3PresignUrl("PUT", key, 900, null, {
           partNumber: String(partNumber),
           uploadId
-        })
+        }, provider)
       });
     }
     log(objectEvent(kind, "multipart_start"), {
-      userId, peerId, scope, size, key, uploadId, partCount: parts.length
+      userId, peerId, scope, size, key, uploadId, partCount: parts.length, provider
     });
     sendJson(res, 200, {
-      ok: true, key, uploadId, multipart: true, partSize, parts, mime, expiresIn: 900
+      ok: true, key, uploadId, multipart: true, partSize, parts, mime, expiresIn: 900, provider
     });
   } catch (error) {
     sendJson(res, 502, { ok: false, error: error.message });
@@ -822,7 +862,7 @@ async function respondUploadUrls(res, options) {
 }
 
 async function respondCompleteUpload(res, options) {
-  const { userId, peerId, scope, key, uploadId, rawParts, kind } = options;
+  const { userId, peerId, scope, key, uploadId, rawParts, kind, provider } = options;
   if (!scope || !isValidScopedObjectKey(scope, key, kind) || !isValidUploadId(uploadId)
       || rawParts.length < 1 || rawParts.length > ALBUM_MULTIPART_MAX_PARTS) {
     sendJson(res, 400, { ok: false, error: "Invalid multipart completion request" });
@@ -846,28 +886,28 @@ async function respondCompleteUpload(res, options) {
   }
   try {
     const result = await s3Request("POST", key, buildCompleteUploadXml(parts),
-      "application/xml", { uploadId });
+      "application/xml", { uploadId }, provider);
     if (result.status >= 200 && result.status < 300) {
-      log(objectEvent(kind, "multipart_complete"), { userId, peerId, scope, key });
+      log(objectEvent(kind, "multipart_complete"), { userId, peerId, scope, key, provider });
       sendJson(res, 200, { ok: true, key });
     } else {
       sendJson(res, 502, { ok: false, error: `Storage complete failed (${result.status})` });
     }
   } catch (error) {
-    sendJson(res, 502, { ok: false, error: error.message });
+    sendJson(res, 502, { ok: error.message });
   }
 }
 
 async function respondAbortUpload(res, options) {
-  const { userId, peerId, scope, key, uploadId, kind } = options;
+  const { userId, peerId, scope, key, uploadId, kind, provider } = options;
   if (!scope || !isValidScopedObjectKey(scope, key, kind) || !isValidUploadId(uploadId)) {
     sendJson(res, 400, { ok: false, error: "Invalid multipart abort request" });
     return;
   }
   try {
-    const result = await s3Request("DELETE", key, null, "application/octet-stream", { uploadId });
+    const result = await s3Request("DELETE", key, null, "application/octet-stream", { uploadId }, provider);
     if ((result.status >= 200 && result.status < 300) || result.status === 404) {
-      log(objectEvent(kind, "multipart_abort"), { userId, peerId, scope, key });
+      log(objectEvent(kind, "multipart_abort"), { userId, peerId, scope, key, provider });
       sendJson(res, 200, { ok: true, key });
     } else {
       sendJson(res, 502, { ok: false, error: `Storage abort failed (${result.status})` });
@@ -878,13 +918,13 @@ async function respondAbortUpload(res, options) {
 }
 
 function respondDownloadUrl(res, options) {
-  const { scope, key, kind } = options;
+  const { scope, key, kind, provider } = options;
   if (!scope || !isValidScopedObjectKey(scope, key, kind)) {
     sendJson(res, 400, { ok: false, error: "Invalid object key for this chat" });
     return;
   }
   sendJson(res, 200, {
-    ok: true, key, downloadUrl: s3PresignUrl("GET", key, 900), expiresIn: 900
+    ok: true, key, downloadUrl: s3PresignUrl("GET", key, 900, null, null, provider), expiresIn: 900, provider
   });
 }
 
@@ -2241,7 +2281,7 @@ const server = http.createServer(async (req, res) => {
     }
     let body;
     try {
-      body = await readJsonBody(req, 65536);
+      body = await readJsonBody(readJsonBody(req, 65536));
     } catch (error) {
       sendJson(res, 400, { ok: false, error: error.message });
       return;
@@ -2350,7 +2390,7 @@ server.on("upgrade", async (req, socket, head) => {
         ? authHeader.slice("Bearer ".length).trim()
         : "";
       if (!verifyAccountPassword(token, account.passwordHash)) {
-        socket.write("HTTP/1.1 401 Unauthorized\\r\\n\\r\\n");
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
