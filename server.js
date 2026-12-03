@@ -1739,6 +1739,7 @@ const server = http.createServer(async (req, res) => {
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
     const scope = chatAlbumScope(userId, peerId);
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
     await respondCompleteUpload(res, {
       userId,
       peerId,
@@ -1746,7 +1747,8 @@ const server = http.createServer(async (req, res) => {
       key: body.key,
       uploadId: body.uploadId,
       rawParts: Array.isArray(body.parts) ? body.parts : [],
-      kind: "album"
+      kind: "album",
+      provider
     });
     return;
   }
@@ -1771,13 +1773,15 @@ const server = http.createServer(async (req, res) => {
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
     const scope = chatAlbumScope(userId, peerId);
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
     await respondAbortUpload(res, {
       userId,
       peerId,
       scope,
       key: body.key,
       uploadId: body.uploadId,
-      kind: "album"
+      kind: "album",
+      provider
     });
     return;
   }
@@ -1925,6 +1929,7 @@ const server = http.createServer(async (req, res) => {
     }
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
     await respondCompleteUpload(res, {
       userId,
       peerId,
@@ -1932,7 +1937,8 @@ const server = http.createServer(async (req, res) => {
       key: body.key,
       uploadId: body.uploadId,
       rawParts: Array.isArray(body.parts) ? body.parts : [],
-      kind: "chat"
+      kind: "chat",
+      provider
     });
     return;
   }
@@ -1955,13 +1961,15 @@ const server = http.createServer(async (req, res) => {
     }
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
     await respondAbortUpload(res, {
       userId,
       peerId,
       scope: chatAlbumScope(userId, peerId),
       key: body.key,
       uploadId: body.uploadId,
-      kind: "chat"
+      kind: "chat",
+      provider
     });
     return;
   }
