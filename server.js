@@ -1714,7 +1714,8 @@ const server = http.createServer(async (req, res) => {
     }
     const timestamp = Date.now();
     const key = `albums/${scope}/${albumId}/${timestamp}-${crypto.randomUUID()}-${safeAlbumName(name)}`;
-    await respondUploadUrls(res, { userId, peerId, scope, key, mime, size, kind: "album" });
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+    await respondUploadUrls(res, { userId, peerId, scope, key, mime, size, kind: "album", provider });
     return;
   }
 
@@ -1835,7 +1836,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const key = `files/${scope}/${Date.now()}-${crypto.randomUUID()}-${safeAlbumName(name)}`;
-    await respondUploadUrls(res, { userId, peerId, scope, key, mime, size, kind: "chat" });
+    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+    await respondUploadUrls(res, { userId, peerId, scope, key, mime, size, kind: "chat", provider });
     return;
   }
 
