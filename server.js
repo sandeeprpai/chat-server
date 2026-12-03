@@ -46,6 +46,11 @@ const TIGRIS_REGION = process.env.TIGRIS_REGION || "auto";
 const IMAGEKIT_PUBLIC_KEY = process.env.IMAGEKIT_PUBLIC_KEY || "";
 const IMAGEKIT_PRIVATE_KEY = process.env.IMAGEKIT_PRIVATE_KEY || "";
 const IMAGEKIT_URL_ENDPOINT = process.env.IMAGEKIT_URL_ENDPOINT || "";
+const IMAGEKIT_ENDPOINT = (process.env.IMAGEKIT_ENDPOINT || "").replace(/\/+$/, "");
+const IMAGEKIT_BUCKET = process.env.IMAGEKIT_BUCKET || "";
+const IMAGEKIT_ACCESS_KEY_ID = process.env.IMAGEKIT_KEY_ID || "";
+const IMAGEKIT_SECRET_ACCESS_KEY = process.env.IMAGEKIT_SECRET_KEY || "";
+const IMAGEKIT_REGION = process.env.IMAGEKIT_REGION || "auto";
 
 function getStorageConfig(provider) {
   if (provider === "tigris" && TIGRIS_ENDPOINT && TIGRIS_ACCESS_KEY_ID && TIGRIS_SECRET_ACCESS_KEY && TIGRIS_BUCKET) {
@@ -55,6 +60,15 @@ function getStorageConfig(provider) {
       secretAccessKey: TIGRIS_SECRET_ACCESS_KEY,
       endpoint: TIGRIS_ENDPOINT,
       region: TIGRIS_REGION
+    };
+  }
+  if (provider === "imagekit" && IMAGEKIT_ENDPOINT && IMAGEKIT_ACCESS_KEY_ID && IMAGEKIT_SECRET_ACCESS_KEY && IMAGEKIT_BUCKET) {
+    return {
+      bucket: IMAGEKIT_BUCKET,
+      accessKeyId: IMAGEKIT_ACCESS_KEY_ID,
+      secretAccessKey: IMAGEKIT_SECRET_ACCESS_KEY,
+      endpoint: IMAGEKIT_ENDPOINT,
+      region: IMAGEKIT_REGION
     };
   }
   return {
@@ -2451,7 +2465,27 @@ function unregisterClient(userId, ws) {
   set.delete(ws);
   if (set.size === 0) {
     clients.delete(userId);
+    broadcastPresenceOffline(userId);
   }
+}
+
+function broadcastPresenceOffline(offlineUserId) {
+  if (!isValidUserId(offlineUserId)) return;
+  const offlinePayload = JSON.stringify({
+    type: "presence",
+    from: offlineUserId.trim().toLowerCase(),
+    state: "offline",
+    at: Date.now()
+  });
+  clients.forEach((sockets, toId) => {
+    if (toId !== offlineUserId.trim().toLowerCase()) {
+      for (const sock of sockets) {
+        if (sock.readyState === sock.OPEN) {
+          sock.send(offlinePayload);
+        }
+      }
+    }
+  });
 }
 
 /** Live socket state used by senders to choose relay chunks vs. a durable B2 upload. */
