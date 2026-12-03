@@ -305,7 +305,6 @@ async function sendFcmPush(toId, payload) {
       },
       data: {
         type: "chat_sync",
-        from: String(payload.from || ""),
         messageId: String(payload.messageId || ""),
         timestamp: String(payload.timestamp || "")
       },
