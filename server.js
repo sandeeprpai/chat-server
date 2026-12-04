@@ -80,6 +80,41 @@ function getStorageConfig(provider) {
   };
 }
 
+function configuredStorageProviders() {
+  const providers = [];
+  if (STORAGE_ENDPOINT && STORAGE_ACCESS_KEY_ID && STORAGE_SECRET_ACCESS_KEY && STORAGE_BUCKET) {
+    providers.push("b2");
+  }
+  if (TIGRIS_ENDPOINT && TIGRIS_ACCESS_KEY_ID && TIGRIS_SECRET_ACCESS_KEY && TIGRIS_BUCKET) {
+    providers.push("tigris");
+  }
+  if (IMAGEKIT_ENDPOINT && IMAGEKIT_ACCESS_KEY_ID && IMAGEKIT_SECRET_ACCESS_KEY && IMAGEKIT_BUCKET) {
+    providers.push("imagekit");
+  }
+  return providers;
+}
+
+function normalizeStorageProvider(provider) {
+  const value = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  return configuredStorageProviders().includes(value) ? value : "";
+}
+
+async function resolveStorageProvider(key, preferred) {
+  const explicit = normalizeStorageProvider(preferred);
+  if (explicit) return explicit;
+  for (const provider of configuredStorageProviders()) {
+    try {
+      const result = await s3Request("HEAD", key, null, "application/octet-stream", null, provider);
+      if (result.status >= 200 && result.status < 300) {
+        return provider;
+      }
+    } catch (_) {
+      // Try the next configured provider.
+    }
+  }
+  return "";
+}
+
 function inferStorageRegion(endpoint) {
   try {
     const host = new URL(endpoint).hostname;
@@ -1819,7 +1854,9 @@ const server = http.createServer(async (req, res) => {
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
     const scope = chatAlbumScope(userId, peerId);
-    respondDownloadUrl(res, { scope, key: body.key, kind: "album" });
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    const provider = await resolveStorageProvider(key, body.provider);
+    respondDownloadUrl(res, { scope, key, kind: "album", provider });
     return;
   }
 
@@ -1889,6 +1926,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 400, { ok: false, error: "Invalid chat file metadata" });
       return;
     }
+    const cloudProvider = await resolveStorageProvider(cloudKey, body.cloudProvider || body.provider);
     const payload = {
       type: "cloud_file",
       from: userId,
@@ -1896,6 +1934,7 @@ const server = http.createServer(async (req, res) => {
       messageId: transferId,
       transferId,
       cloudKey,
+      cloudProvider,
       fileName: typeof body.fileName === "string" ? body.fileName.slice(0, 255) : "file",
       fileMime: typeof body.fileMime === "string" ? body.fileMime.slice(0, 128) : "*/*",
       fileSize,
@@ -2068,10 +2107,13 @@ const server = http.createServer(async (req, res) => {
     }
     const userId = isValidUserId(body.userId) ? body.userId.trim().toLowerCase() : "";
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
+    const key = typeof body.key === "string" ? body.key.trim() : "";
+    const provider = await resolveStorageProvider(key, body.provider);
     respondDownloadUrl(res, {
       scope: chatAlbumScope(userId, peerId),
-      key: body.key,
-      kind: "chat"
+      key,
+      kind: "chat",
+      provider
     });
     return;
   }
@@ -2168,13 +2210,14 @@ const server = http.createServer(async (req, res) => {
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
     const scope = chatAlbumScope(userId, peerId);
     const key = body.key;
+    const provider = await resolveStorageProvider(key, body.provider);
     if (!scope || !isValidAlbumKey(scope, key)) {
       sendJson(res, 400, { ok: false, error: "Invalid album key for this chat" });
       return;
     }
     try {
-      const deletedVersions = await deleteStoredObject(key);
-      sendJson(res, 200, { ok: true, key, deletedVersions });
+      const deletedVersions = await deleteStoredObject(key, provider);
+      sendJson(res, 200, { ok: true, key, provider, deletedVersions });
     } catch (error) {
       sendJson(res, 502, { ok: false, error: error.message });
     }
@@ -2202,6 +2245,7 @@ const server = http.createServer(async (req, res) => {
     const peerId = isValidUserId(body.peerId) ? body.peerId.trim().toLowerCase() : "";
     const scope = chatAlbumScope(userId, peerId);
     const key = typeof body.key === "string" ? body.key.trim() : "";
+    const provider = normalizeStorageProvider(body.provider);
     if (!scope || !isValidScopedObjectKey(scope, key, "chat")) {
       sendJson(res, 400, { ok: false, error: "Invalid chat file key for this chat" });
       return;
@@ -2211,9 +2255,10 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 401, { ok: false, error: "Account password is required" });
         return;
       }
-      const deletedVersions = await deleteStoredObject(key);
-      log(objectEvent("chat", "delete"), { userId, peerId, scope, key, deletedVersions });
-      sendJson(res, 200, { ok: true, key, deletedVersions });
+      const resolvedProvider = await resolveStorageProvider(key, provider);
+      const deletedVersions = await deleteStoredObject(key, resolvedProvider);
+      log(objectEvent("chat", "delete"), { userId, peerId, scope, key, provider: resolvedProvider, deletedVersions });
+      sendJson(res, 200, { ok: true, key, provider: resolvedProvider, deletedVersions });
     } catch (error) {
       sendJson(res, 502, { ok: false, error: error.message });
     }
